@@ -1,0 +1,34 @@
+name: Сборка Windows-программ
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Python 3.8 — чтобы готовые .exe работали даже на Windows 7/8
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.8"
+
+      - name: Установка зависимостей
+        run: pip install "pyinstaller==5.13.2" openpyxl
+
+      - name: Сборка оконной версии
+        run: pyinstaller --noconfirm --clean --onefile --windowed --name YandexDrafts yandex_drafts_app.py
+
+      - name: Сборка веб-версии
+        run: pyinstaller --noconfirm --clean --onefile --console --name YandexDraftsWeb yandex_web_app.py
+
+      - name: Готовые программы
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-exe
+          path: |
+            dist/YandexDrafts.exe
+            dist/YandexDraftsWeb.exe

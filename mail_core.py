@@ -1,0 +1,289 @@
+# -*- coding: utf-8 -*-
+"""
+Общая логика: чтение таблицы адресатов, сборка письма, работа с Яндекс Почтой.
+
+Таблица (.xlsx или .csv): колонка с адресом, колонка с текстом письма,
+необязательные колонки с темой и именем. Колонки определяются автоматически
+по заголовкам (почта/email/адрес, письмо/текст, тема/subject, имя/фио)
+или по содержимому.
+
+Для входа нужен ПАРОЛЬ ПРИЛОЖЕНИЯ Яндекса (не обычный пароль):
+id.yandex.ru -> Безопасность -> Пароли приложений -> создать для "Почта".
+"""
+
+import csv
+import imaplib
+import re
+import smtplib
+import socket
+import time
+from email.header import Header
+from email.message import EmailMessage
+from email.utils import formataddr, formatdate
+from pathlib import Path
+
+IMAP_HOST = "imap.yandex.ru"
+IMAP_PORT = 993
+SMTP_HOST = "smtp.yandex.ru"
+SMTP_PORT = 465
+
+EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]{2,}$")
+
+HEADER_KEYS = {
+    "email": ("почт", "email", "e-mail", "mail", "адрес"),
+    "text": ("письм", "текст", "сообщен", "letter", "text", "body"),
+    "subject": ("тема", "subject"),
+    "name": ("имя", "фио", "name"),
+}
+
+AUTH_ERROR_TEXT = (
+    "Яндекс отклонил вход. Проверьте логин и ПАРОЛЬ ПРИЛОЖЕНИЯ "
+    "(обычный пароль не подходит): id.yandex.ru -> Безопасность -> Пароли приложений."
+)
+
+
+# ---------------------------------------------------------------- таблица ---
+
+def _read_xlsx(path):
+    from openpyxl import load_workbook
+
+    wb = load_workbook(path, read_only=True, data_only=True)
+    try:
+        ws = wb.active
+        return [
+            ["" if c is None else str(c).strip() for c in row]
+            for row in ws.iter_rows(values_only=True)
+        ]
+    finally:
+        wb.close()
+
+
+def _read_csv(path):
+    raw = Path(path).read_bytes()
+    text = None
+    for enc in ("utf-8-sig", "utf-8", "cp1251"):
+        try:
+            text = raw.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        raise ValueError("Не удалось определить кодировку CSV-файла")
+    sample = text[:4096]
+    try:
+        delim = csv.Sniffer().sniff(sample, delimiters=";,\t").delimiter
+    except csv.Error:
+        delim = ";" if sample.count(";") >= sample.count(",") else ","
+    return [[c.strip() for c in row] for row in csv.reader(text.splitlines(), delimiter=delim)]
+
+
+def parse_rows(rows):
+    """Возвращает (список получателей, число пропущенных строк)."""
+    rows = [r for r in rows if any(c for c in r)]
+    if not rows:
+        raise ValueError("Файл пустой")
+
+    idx = {"email": None, "text": None, "subject": None, "name": None}
+    for i, cell in enumerate(rows[0]):
+        low = cell.lower()
+        for key, words in HEADER_KEYS.items():
+            if idx[key] is None and any(w in low for w in words):
+                idx[key] = i
+
+    if idx["email"] is not None and not EMAIL_RE.match(rows[0][idx["email"]] or ""):
+        data = rows[1:]  # первая строка — заголовок
+    else:
+        # заголовков нет: ищем колонку, где больше всего похожих на email значений
+        best_col, best_cnt = None, 0
+        for i in range(max(len(r) for r in rows)):
+            cnt = sum(1 for r in rows if i < len(r) and EMAIL_RE.match(r[i] or ""))
+            if cnt > best_cnt:
+                best_col, best_cnt = i, cnt
+        if best_col is None:
+            raise ValueError("В файле не найдено ни одного адреса электронной почты")
+        idx["email"] = best_col
+        data = rows
+
+    if idx["text"] is None or idx["text"] == idx["email"]:
+        # колонка с самым длинным суммарным текстом (кроме email-колонки)
+        best_col, best_len = None, 0
+        for i in range(max(len(r) for r in data)):
+            if i == idx["email"]:
+                continue
+            total = sum(len(r[i]) for r in data if i < len(r))
+            if total > best_len:
+                best_col, best_len = i, total
+        if best_col is None or best_len == 0:
+            raise ValueError("Не найдена колонка с текстом письма")
+        idx["text"] = best_col
+
+    recipients, skipped = [], 0
+    for r in data:
+        def cell(key):
+            i = idx[key]
+            return r[i] if i is not None and i < len(r) else ""
+
+        email = cell("email")
+        if not EMAIL_RE.match(email):
+            skipped += 1
+            continue
+        recipients.append(
+            {
+                "email": email,
+                "text": cell("text"),
+                "subject": cell("subject"),
+                "name": cell("name"),
+            }
+        )
+    if not recipients:
+        raise ValueError("Не найдено ни одной строки с корректным адресом")
+    return recipients, skipped
+
+
+def load_recipients(path):
+    ext = Path(path).suffix.lower()
+    if ext in (".xlsx", ".xlsm"):
+        rows = _read_xlsx(path)
+    elif ext == ".csv":
+        rows = _read_csv(path)
+    else:
+        raise ValueError("Поддерживаются файлы .xlsx и .csv")
+    return parse_rows(rows)
+
+
+# ----------------------------------------------------------------- письма ---
+
+def build_message(login, sender_name, to_addr, subject, text):
+    msg = EmailMessage()
+    if sender_name:
+        msg["From"] = formataddr((str(Header(sender_name, "utf-8")), login))
+    else:
+        msg["From"] = login
+    msg["To"] = to_addr
+    msg["Subject"] = subject or ""
+    msg["Date"] = formatdate(localtime=True)
+    msg.set_content(text, charset="utf-8", cte="quoted-printable")
+    return msg
+
+
+def find_drafts_folder(imap):
+    """Ищет папку черновиков по флагу \\Drafts, иначе 'Drafts'."""
+    try:
+        typ, boxes = imap.list()
+        if typ == "OK" and boxes:
+            for box in boxes:
+                line = box.decode("utf-8", "replace") if isinstance(box, bytes) else box
+                if "\\Drafts" in line:
+                    name = line.rsplit(' "', 1)[-1].strip('"')
+                    if name:
+                        return name
+    except Exception:
+        pass
+    return "Drafts"
+
+
+def _subject_for(recipient, default_subject):
+    return recipient["subject"] or default_subject
+
+
+def check_login(login, password):
+    """Проверяет логин/пароль приложения. Бросает исключение при ошибке."""
+    socket.setdefaulttimeout(30)
+    try:
+        imap = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT)
+        try:
+            imap.login(login, password)
+        finally:
+            try:
+                imap.logout()
+            except Exception:
+                pass
+    finally:
+        socket.setdefaulttimeout(None)
+
+
+CONN_ERROR_TEXT = (
+    "Не удалось связаться с сервером Яндекса. Проверьте интернет. "
+    "Если перед этим были неудачные попытки входа — подождите минуту и повторите. "
+    "Подробности: {err}"
+)
+
+
+def create_drafts(login, password, sender_name, recipients, default_subject, log, progress):
+    socket.setdefaulttimeout(60)
+    try:
+        imap = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT)
+    except (OSError, imaplib.IMAP4.error) as e:
+        raise RuntimeError(CONN_ERROR_TEXT.format(err=e))
+    try:
+        try:
+            imap.login(login, password)
+        except imaplib.IMAP4.abort as e:
+            raise RuntimeError(CONN_ERROR_TEXT.format(err=e))
+        except imaplib.IMAP4.error:
+            raise RuntimeError(AUTH_ERROR_TEXT)
+        folder = find_drafts_folder(imap)
+        log(f"Папка черновиков: {folder}")
+        ok = 0
+        for i, r in enumerate(recipients, 1):
+            try:
+                msg = build_message(
+                    login, sender_name, r["email"], _subject_for(r, default_subject), r["text"]
+                )
+                typ, resp = imap.append(
+                    f'"{folder}"',
+                    "\\Drafts",
+                    imaplib.Time2Internaldate(time.time()),
+                    msg.as_bytes(),
+                )
+                if typ == "OK":
+                    ok += 1
+                    log(f"[{i}/{len(recipients)}] черновик для {r['email']} — OK")
+                else:
+                    log(f"[{i}/{len(recipients)}] {r['email']} — ошибка: {resp}")
+            except Exception as e:
+                log(f"[{i}/{len(recipients)}] {r['email']} — ошибка: {e}")
+            progress(i)
+        try:
+            imap.logout()
+        except Exception:
+            pass
+        return ok
+    finally:
+        socket.setdefaulttimeout(None)
+
+
+def send_letters(login, password, sender_name, recipients, default_subject, log, progress):
+    socket.setdefaulttimeout(60)
+    try:
+        smtp = smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT)
+    except (OSError, smtplib.SMTPException) as e:
+        raise RuntimeError(CONN_ERROR_TEXT.format(err=e))
+    try:
+        try:
+            smtp.login(login, password)
+        except smtplib.SMTPAuthenticationError:
+            raise RuntimeError(AUTH_ERROR_TEXT)
+        except (smtplib.SMTPException, OSError) as e:
+            raise RuntimeError(CONN_ERROR_TEXT.format(err=e))
+        ok = 0
+        for i, r in enumerate(recipients, 1):
+            try:
+                msg = build_message(
+                    login, sender_name, r["email"], _subject_for(r, default_subject), r["text"]
+                )
+                smtp.send_message(msg, from_addr=login, to_addrs=[r["email"]])
+                ok += 1
+                log(f"[{i}/{len(recipients)}] отправлено: {r['email']} — OK")
+            except Exception as e:
+                log(f"[{i}/{len(recipients)}] {r['email']} — ошибка: {e}")
+            progress(i)
+            if i < len(recipients):
+                time.sleep(1)  # пауза между письмами, чтобы не словить антиспам
+        try:
+            smtp.quit()
+        except Exception:
+            pass
+        return ok
+    finally:
+        socket.setdefaulttimeout(None)
