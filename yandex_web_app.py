@@ -3,8 +3,8 @@
 Веб-версия: запускается на компьютере, интерфейс открывается в браузере.
 С этого же Wi-Fi к ней можно подключиться с iPad/телефона/другого компьютера.
 
-Запуск:  python yandex_web_app.py   (или готовый YandexDraftsWeb.exe)
-Остановка: Ctrl+C или закрыть окно консоли.
+Запуск:  python yandex_web_app.py   (или готовый YandexDraftsWeb / .exe / .app)
+Остановка: кнопка «Выключить сервер» на странице, Ctrl+C или закрыть окно.
 """
 
 import imaplib
@@ -39,6 +39,7 @@ STATE = {
     "error": "",
 }
 LOCK = threading.Lock()
+LAN_IP = "127.0.0.1"
 
 PAGE = """<!doctype html>
 <html lang="ru">
@@ -61,6 +62,7 @@ PAGE = """<!doctype html>
  #fill{height:100%;width:0;background:#fc3f1d;transition:width .3s}
  #log{background:#111;color:#c8f0c8;font:12px/1.5 Menlo,Consolas,monospace;padding:10px;border-radius:6px;height:220px;overflow:auto;white-space:pre-wrap}
  #fileinfo{font-size:13px;margin-top:6px;color:#2a7d2a}
+ #foot{margin:16px 0 30px;font-size:13px;color:#555}
 </style>
 </head>
 <body>
@@ -90,6 +92,11 @@ PAGE = """<!doctype html>
 </div>
 <div id="bar"><div id="fill"></div></div>
 <div id="log"></div>
+
+<div id="foot">
+  Этот же интерфейс с iPad/телефона (та же Wi-Fi сеть): <b>%%LAN_URL%%</b><br>
+  <button class="secondary" style="margin-top:10px" onclick="shutdown()">Выключить сервер</button>
+</div>
 
 <script>
 var polling = null, logShown = 0, recipientsLoaded = false;
@@ -169,6 +176,12 @@ async function startJob(mode){
   refresh();
 }
 
+async function shutdown(){
+  if(!confirm('Остановить сервер? Страница перестанет работать.')) return;
+  try { await fetch('/api/shutdown', {method:'POST'}); } catch(e) {}
+  document.body.innerHTML = '<p style="font-family:sans-serif;max-width:600px;margin:40px auto">Сервер остановлен — это окно можно закрыть.</p>';
+}
+
 refresh();
 </script>
 </body>
@@ -226,7 +239,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urlparse(self.path).path
         if path == "/":
-            self._html(PAGE)
+            url = f"http://{LAN_IP}:{self.server.server_address[1]}"
+            self._html(PAGE.replace("%%LAN_URL%%", url))
         elif path == "/api/status":
             with LOCK:
                 snap = {
@@ -259,6 +273,9 @@ class Handler(BaseHTTPRequestHandler):
             self._start(body)
         elif path == "/api/check":
             self._check(body)
+        elif path == "/api/shutdown":
+            self._json({"ok": True})
+            threading.Timer(0.5, self.server.shutdown).start()
         else:
             self.send_error(404)
 
@@ -366,6 +383,7 @@ def lan_ip():
 
 
 def main():
+    global LAN_IP
     server = None
     for port in (8000, 8080, 8765):
         try:
@@ -377,20 +395,23 @@ def main():
         print("Не удалось найти свободный порт (пробовал 8000, 8080, 8765).")
         sys.exit(1)
 
-    ip = lan_ip()
+    LAN_IP = lan_ip()
+    port = server.server_address[1]
     print("=" * 60)
     print("Сервер запущен. НЕ закрывайте это окно, пока работаете.")
     print()
     print(f"  На этом компьютере:  http://127.0.0.1:{port}")
-    print(f"  С iPad/телефона (та же Wi-Fi сеть):  http://{ip}:{port}")
+    print(f"  С iPad/телефона (та же Wi-Fi сеть):  http://{LAN_IP}:{port}")
     print()
-    print("Остановка: Ctrl+C или просто закройте окно.")
+    print("Остановка: кнопка «Выключить сервер» на странице,")
+    print("Ctrl+C или просто закройте окно.")
     print("=" * 60)
     threading.Timer(0.5, lambda: webbrowser.open(f"http://127.0.0.1:{port}")).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
+    print("Сервер остановлен.")
 
 
 if __name__ == "__main__":
