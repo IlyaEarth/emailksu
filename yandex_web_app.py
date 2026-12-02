@@ -14,6 +14,7 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -189,6 +190,15 @@ refresh();
 """
 
 
+def _shutdown_and_exit(server):
+    time.sleep(0.3)
+    try:
+        server.shutdown()
+    except Exception:
+        pass
+    os._exit(0)  # гарантированно завершаем процесс (иначе на Mac может зависнуть)
+
+
 def _job(mode, login, password, sender_name, subject, recipients):
     def log(msg):
         with LOCK:
@@ -275,7 +285,7 @@ class Handler(BaseHTTPRequestHandler):
             self._check(body)
         elif path == "/api/shutdown":
             self._json({"ok": True})
-            threading.Timer(0.5, self.server.shutdown).start()
+            threading.Thread(target=_shutdown_and_exit, args=(self.server,), daemon=True).start()
         else:
             self.send_error(404)
 
@@ -406,7 +416,9 @@ def main():
     print("Остановка: кнопка «Выключить сервер» на странице,")
     print("Ctrl+C или просто закройте окно.")
     print("=" * 60)
-    threading.Timer(0.5, lambda: webbrowser.open(f"http://127.0.0.1:{port}")).start()
+    t = threading.Timer(0.5, lambda: webbrowser.open(f"http://127.0.0.1:{port}"))
+    t.daemon = True
+    t.start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
