@@ -173,17 +173,23 @@ def build_message(login, sender_name, to_addr, subject, text):
     return msg
 
 
+LIST_DRAFTS_RE = re.compile(r'\([^)]*\\Drafts[^)]*\)\s+"[^"]*"\s+"?([^"]+?)"?\s*$')
+
+
 def find_drafts_folder(imap):
-    """Ищет папку черновиков по флагу \\Drafts, иначе 'Drafts'."""
+    """Ищет папку черновиков по флагу \\Drafts, иначе 'Drafts'.
+
+    Ответ сервера вида: (\\HasNoChildren \\Drafts) "|" Drafts
+    Разделитель у Яндекса — "|", у Gmail "/" — парсим по RFC, а не строкой.
+    """
     try:
         typ, boxes = imap.list()
         if typ == "OK" and boxes:
             for box in boxes:
                 line = box.decode("utf-8", "replace") if isinstance(box, bytes) else box
-                if "\\Drafts" in line:
-                    name = line.rsplit(' "', 1)[-1].strip('"')
-                    if name:
-                        return name
+                m = LIST_DRAFTS_RE.search(line)
+                if m and m.group(1):
+                    return m.group(1)
     except Exception:
         pass
     return "Drafts"
@@ -237,12 +243,12 @@ def create_drafts(login, password, sender_name, recipients, default_subject, log
                 msg = build_message(
                     login, sender_name, r["email"], _subject_for(r, default_subject), r["text"]
                 )
-                typ, resp = imap.append(
-                    f'"{folder}"',
-                    "\\Drafts",
-                    imaplib.Time2Internaldate(time.time()),
-                    msg.as_bytes(),
-                )
+                data = msg.as_bytes()
+                date = imaplib.Time2Internaldate(time.time())
+                typ, resp = imap.append(f'"{folder}"', "\\Drafts", date, data)
+                if typ != "OK":
+                    # некоторые серверы не принимают флаг \Drafts — пробуем без него
+                    typ, resp = imap.append(f'"{folder}"', "", date, data)
                 if typ == "OK":
                     ok += 1
                     log(f"[{i}/{len(recipients)}] черновик для {r['email']} — OK")
