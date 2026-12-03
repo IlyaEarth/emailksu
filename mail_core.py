@@ -153,14 +153,21 @@ def load_recipients(path):
 
 # ----------------------------------------------------------------- письма ---
 
+def _clean_header(value):
+    """Убирает переносы строк (Alt+Enter в Excel) и лишние пробелы —
+    заголовки письма не могут их содержать."""
+    return " ".join(str(value or "").split())
+
+
 def build_message(login, sender_name, to_addr, subject, text):
     msg = EmailMessage()
+    sender_name = _clean_header(sender_name)
     if sender_name:
         msg["From"] = formataddr((str(Header(sender_name, "utf-8")), login))
     else:
         msg["From"] = login
     msg["To"] = to_addr
-    msg["Subject"] = subject or ""
+    msg["Subject"] = _clean_header(subject)
     msg["Date"] = formatdate(localtime=True)
     msg.set_content(text, charset="utf-8", cte="quoted-printable")
     return msg
