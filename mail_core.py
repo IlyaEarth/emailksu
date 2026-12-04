@@ -42,6 +42,12 @@ AUTH_ERROR_TEXT = (
     "(обычный пароль не подходит): id.yandex.ru -> Безопасность -> Пароли приложений."
 )
 
+CONN_ERROR_TEXT = (
+    "Не удалось связаться с сервером Яндекса. Проверьте интернет. "
+    "Если перед этим были неудачные попытки входа — подождите минуту и повторите. "
+    "Подробности: {err}"
+)
+
 
 # ---------------------------------------------------------------- таблица ---
 
@@ -160,7 +166,7 @@ def _clean_header(value):
     return " ".join(str(value or "").split())
 
 
-def build_message(login, sender_name, to_addr, subject, text):
+def build_message(login, sender_name, to_addr, subject, text, link=""):
     msg = EmailMessage()
     sender_name = _clean_header(sender_name)
     if sender_name:
@@ -170,6 +176,12 @@ def build_message(login, sender_name, to_addr, subject, text):
     msg["To"] = to_addr
     msg["Subject"] = _clean_header(subject)
     msg["Date"] = formatdate(localtime=True)
+    text = (text or "").rstrip()
+    link = " ".join(str(link or "").split())
+    if link:
+        if "://" not in link:
+            link = "https://" + link
+        text += "\n\n" + link
     msg.set_content(text, charset="utf-8", cte="quoted-printable")
     return msg
 
@@ -241,10 +253,6 @@ def _append_draft(imap, folder, date, data):
     return typ, resp
 
 
-def _subject_for(recipient, default_subject):
-    return recipient["subject"] or default_subject
-
-
 def check_login(login, password):
     """Проверяет логин/пароль приложения. Бросает исключение при ошибке."""
     socket.setdefaulttimeout(30)
@@ -261,14 +269,7 @@ def check_login(login, password):
         socket.setdefaulttimeout(None)
 
 
-CONN_ERROR_TEXT = (
-    "Не удалось связаться с сервером Яндекса. Проверьте интернет. "
-    "Если перед этим были неудачные попытки входа — подождите минуту и повторите. "
-    "Подробности: {err}"
-)
-
-
-def create_drafts(login, password, sender_name, recipients, default_subject, log, progress):
+def create_drafts(login, password, sender_name, recipients, default_subject, log, progress, link=""):
     socket.setdefaulttimeout(60)
     try:
         imap = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT)
@@ -287,7 +288,8 @@ def create_drafts(login, password, sender_name, recipients, default_subject, log
         for i, r in enumerate(recipients, 1):
             try:
                 msg = build_message(
-                    login, sender_name, r["email"], _subject_for(r, default_subject), r["text"]
+                    login, sender_name, r["email"], _subject_for(r, default_subject),
+                    r["text"], link,
                 )
                 data = msg.as_bytes()
                 date = imaplib.Time2Internaldate(time.time())
@@ -309,7 +311,11 @@ def create_drafts(login, password, sender_name, recipients, default_subject, log
         socket.setdefaulttimeout(None)
 
 
-def send_letters(login, password, sender_name, recipients, default_subject, log, progress):
+def _subject_for(recipient, default_subject):
+    return recipient["subject"] or default_subject
+
+
+def send_letters(login, password, sender_name, recipients, default_subject, log, progress, link=""):
     socket.setdefaulttimeout(60)
     try:
         smtp = smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT)
@@ -326,7 +332,8 @@ def send_letters(login, password, sender_name, recipients, default_subject, log,
         for i, r in enumerate(recipients, 1):
             try:
                 msg = build_message(
-                    login, sender_name, r["email"], _subject_for(r, default_subject), r["text"]
+                    login, sender_name, r["email"], _subject_for(r, default_subject),
+                    r["text"], link,
                 )
                 smtp.send_message(msg, from_addr=login, to_addrs=[r["email"]])
                 ok += 1

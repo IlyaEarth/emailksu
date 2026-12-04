@@ -79,6 +79,9 @@ PAGE = """<!doctype html>
 <input id="name" type="text">
 <label>Тема (если нет в файле)</label>
 <input id="subject" type="text">
+<label>Ссылка на Яндекс Диск (необязательно)</label>
+<input id="link" type="text" placeholder="https://disk.yandex.ru/...">
+<div class="hint">Добавится в конец каждого письма. У файла на Диске должен быть включён доступ по ссылке.</div>
 
 <label>Файл с таблицей (.xlsx или .csv)</label>
 <input id="file" type="file" accept=".xlsx,.csv">
@@ -151,7 +154,8 @@ function creds(){
     login: document.getElementById('login').value,
     password: document.getElementById('password').value,
     sender_name: document.getElementById('name').value,
-    subject: document.getElementById('subject').value
+    subject: document.getElementById('subject').value,
+    link: document.getElementById('link').value
   };
 }
 
@@ -199,7 +203,7 @@ def _shutdown_and_exit(server):
     os._exit(0)  # гарантированно завершаем процесс (иначе на Mac может зависнуть)
 
 
-def _job(mode, login, password, sender_name, subject, recipients):
+def _job(mode, login, password, sender_name, subject, link, recipients):
     def log(msg):
         with LOCK:
             STATE["log"].append(str(msg))
@@ -212,7 +216,7 @@ def _job(mode, login, password, sender_name, subject, recipients):
     log(f"— {title}: {len(recipients)} шт., аккаунт {login} —")
     try:
         func = create_drafts if mode == "drafts" else send_letters
-        ok = func(login, password, sender_name, recipients, subject, log, progress)
+        ok = func(login, password, sender_name, recipients, subject, log, progress, link)
         log(f"Готово: успешно {ok} из {len(recipients)}.")
     except Exception as e:
         log(f"ОШИБКА: {e}")
@@ -350,6 +354,7 @@ class Handler(BaseHTTPRequestHandler):
                 password,
                 (params.get("sender_name") or "").strip(),
                 (params.get("subject") or "").strip(),
+                (params.get("link") or "").strip(),
                 recipients,
             ),
             daemon=True,
