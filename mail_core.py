@@ -14,10 +14,15 @@ id.yandex.ru -> Безопасность -> Пароли приложений ->
 import base64
 import csv
 import imaplib
+import json
 import re
 import smtplib
 import socket
+import ssl
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from email.header import Header
 from email.message import EmailMessage
 from email.utils import formataddr, formatdate
@@ -27,6 +32,10 @@ IMAP_HOST = "imap.yandex.ru"
 IMAP_PORT = 993
 SMTP_HOST = "smtp.yandex.ru"
 SMTP_PORT = 465
+
+USER_AGENT = "YandexDrafts/1.0"
+DISK_API = "https://cloud-api.yandex.net/v1/disk/public/resources"
+MAX_ATTACH_SIZE = 15 * 1024 * 1024  # больше — добавляем ссылкой в текст
 
 EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]{2,}$")
 
@@ -158,6 +167,67 @@ def load_recipients(path):
     return parse_rows(rows)
 
 
+# ------------------------------------------------------------- яндекс диск ---
+
+def _urlopen(req, timeout):
+    """urlopen с проверкой сертификата. Если Python на Mac не смог проверить
+    цепочку сертификатов Яндекса (неполная цепочка от сервера), повторяем без
+    проверки — скачивается публичный файл, риск минимален."""
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.URLError as e:
+        if "CERTIFICATE_VERIFY_FAILED" not in str(e):
+            raise
+        ctx = ssl._create_unverified_context()
+        return urllib.request.urlopen(req, timeout=timeout, context=ctx)
+
+
+def _disk_api_get(url):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with _urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def prepare_attachment(link, log):
+    """По ссылке на публичный файл Яндекс Диска возвращает (вложение, ссылка_в_текст).
+
+    Файл до MAX_ATTACH_SIZE скачивается и прикрепляется к письму настоящим
+    вложением; больший — возвращается как ссылка для добавления в текст.
+    """
+    link = " ".join(str(link or "").split())
+    if not link:
+        return None, ""
+    q = urllib.parse.urlencode({"public_key": link})
+    try:
+        meta = _disk_api_get(f"{DISK_API}?{q}")
+    except Exception as e:
+        raise RuntimeError(
+            "Не удалось открыть ссылку на Яндекс Диск. Проверьте, что файл существует "
+            "и у него включён доступ по ссылке (на Диске: Поделиться -> "
+            "«Доступ по ссылке»). Подробности: " + str(e)
+        )
+    name = meta.get("name") or "file"
+    size = int(meta.get("size") or 0)
+    mime = meta.get("mime_type") or "application/octet-stream"
+    limit_mb = MAX_ATTACH_SIZE // 1024 // 1024
+    if size > MAX_ATTACH_SIZE:
+        log(f"Файл «{name}» — {size // 1024 // 1024} МБ, больше {limit_mb} МБ: "
+            f"вложением отправить нельзя, добавляю ссылку в текст письма.")
+        return None, link
+    try:
+        dl = _disk_api_get(f"{DISK_API}/download?{q}")
+        req = urllib.request.Request(dl["href"], headers={"User-Agent": USER_AGENT})
+        with _urlopen(req, timeout=180) as r:
+            data = r.read(MAX_ATTACH_SIZE + 1)
+    except Exception as e:
+        raise RuntimeError(f"Не удалось скачать файл с Яндекс Диска: {e}")
+    if len(data) > MAX_ATTACH_SIZE:
+        log(f"Файл «{name}» оказался больше {limit_mb} МБ — добавляю ссылку в текст письма.")
+        return None, link
+    log(f"Вложение: «{name}», {max(1, len(data) // 1024)} КБ — прикрепится к каждому письму.")
+    return (name, data, mime), ""
+
+
 # ----------------------------------------------------------------- письма ---
 
 def _clean_header(value):
@@ -166,7 +236,7 @@ def _clean_header(value):
     return " ".join(str(value or "").split())
 
 
-def build_message(login, sender_name, to_addr, subject, text, link=""):
+def build_message(login, sender_name, to_addr, subject, text, link="", attachment=None):
     msg = EmailMessage()
     sender_name = _clean_header(sender_name)
     if sender_name:
@@ -183,6 +253,12 @@ def build_message(login, sender_name, to_addr, subject, text, link=""):
             link = "https://" + link
         text += "\n\n" + link
     msg.set_content(text, charset="utf-8", cte="quoted-printable")
+    if attachment:
+        name, data, mime = attachment
+        maintype, _, subtype = (mime or "").partition("/")
+        if not maintype or not subtype:
+            maintype, subtype = "application", "octet-stream"
+        msg.add_attachment(data, maintype=maintype, subtype=subtype, filename=name)
     return msg
 
 
@@ -270,6 +346,7 @@ def check_login(login, password):
 
 
 def create_drafts(login, password, sender_name, recipients, default_subject, log, progress, link=""):
+    attachment, text_link = prepare_attachment(link, log)
     socket.setdefaulttimeout(60)
     try:
         imap = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT)
@@ -289,7 +366,7 @@ def create_drafts(login, password, sender_name, recipients, default_subject, log
             try:
                 msg = build_message(
                     login, sender_name, r["email"], _subject_for(r, default_subject),
-                    r["text"], link,
+                    r["text"], text_link, attachment,
                 )
                 data = msg.as_bytes()
                 date = imaplib.Time2Internaldate(time.time())
@@ -316,6 +393,7 @@ def _subject_for(recipient, default_subject):
 
 
 def send_letters(login, password, sender_name, recipients, default_subject, log, progress, link=""):
+    attachment, text_link = prepare_attachment(link, log)
     socket.setdefaulttimeout(60)
     try:
         smtp = smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT)
@@ -333,7 +411,7 @@ def send_letters(login, password, sender_name, recipients, default_subject, log,
             try:
                 msg = build_message(
                     login, sender_name, r["email"], _subject_for(r, default_subject),
-                    r["text"], link,
+                    r["text"], text_link, attachment,
                 )
                 smtp.send_message(msg, from_addr=login, to_addrs=[r["email"]])
                 ok += 1

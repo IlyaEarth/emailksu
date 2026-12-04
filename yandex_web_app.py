@@ -79,9 +79,9 @@ PAGE = """<!doctype html>
 <input id="name" type="text">
 <label>Тема (если нет в файле)</label>
 <input id="subject" type="text">
-<label>Ссылка на Яндекс Диск (необязательно)</label>
+<label>Ссылка на файл с Яндекс Диска (необязательно)</label>
 <input id="link" type="text" placeholder="https://disk.yandex.ru/...">
-<div class="hint">Добавится в конец каждого письма. У файла на Диске должен быть включён доступ по ссылке.</div>
+<div class="hint">Файл прикрепится к каждому письму как вложение (до 15 МБ; больший — добавится ссылкой в текст). На Диске должен быть включён доступ по ссылке.</div>
 
 <label>Файл с таблицей (.xlsx или .csv)</label>
 <input id="file" type="file" accept=".xlsx,.csv">

@@ -51,11 +51,11 @@ class App(tk.Tk):
         ttk.Label(frm, text="Тема (если нет в файле):").grid(row=4, column=0, sticky="w")
         ttk.Entry(frm, textvariable=self.subject, width=40).grid(row=4, column=1, sticky="ew")
 
-        ttk.Label(frm, text="Ссылка (Яндекс Диск,\nнеобязательно):").grid(row=5, column=0, sticky="w")
+        ttk.Label(frm, text="Ссылка на файл с Диска\n(необязательно):").grid(row=5, column=0, sticky="w")
         ttk.Entry(frm, textvariable=self.link, width=40).grid(row=5, column=1, sticky="ew")
         ttk.Label(
             frm,
-            text="Добавится в конец каждого письма. У файла на Диске должен быть доступ по ссылке.",
+            text="Файл прикрепится к каждому письму (до 15 МБ; больший — добавится ссылкой).\nНужен доступ по ссылке на Диске.",
             foreground="#666",
         ).grid(row=6, column=0, columnspan=2, sticky="w")
 
