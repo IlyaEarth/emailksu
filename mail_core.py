@@ -11,6 +11,7 @@
 id.yandex.ru -> Безопасность -> Пароли приложений -> создать для "Почта".
 """
 
+import base64
 import csv
 import imaplib
 import re
@@ -195,6 +196,51 @@ def find_drafts_folder(imap):
     return "Drafts"
 
 
+def decode_imap_utf7(name):
+    """Декодирует modified UTF-7 имена папок IMAP — только для красивого
+    вывода в журнал (на сервер имя отправляется в исходном виде).
+    Пример: '&BCcENQRABD0EPgQyBDgEOgQ4-' -> 'Черновики'."""
+    out, i = [], 0
+    while i < len(name):
+        if name[i] != "&":
+            out.append(name[i])
+            i += 1
+            continue
+        j = name.find("-", i)
+        if j == -1:
+            out.append(name[i:])
+            break
+        chunk = name[i + 1:j]
+        if not chunk:
+            out.append("&")
+        else:
+            b64 = chunk.replace(",", "/")
+            b64 += "=" * (-len(b64) % 4)
+            try:
+                out.append(base64.b64decode(b64).decode("utf-16-be"))
+            except Exception:
+                out.append(name[i:j + 1])
+        i = j + 1
+    return "".join(out)
+
+
+def _append_draft(imap, folder, date, data):
+    """Сохраняет письмо в папку черновиков.
+
+    Флаг сообщения — \\Draft (RFC 3501); \\Drafts — это атрибут папки,
+    Яндекс отклоняет его в APPEND с 'Command syntax error'.
+    imaplib на ответ BAD бросает исключение — ловим и пробуем без флага.
+    """
+    for flags in ("\\Draft", ""):
+        try:
+            typ, resp = imap.append(f'"{folder}"', flags, date, data)
+        except imaplib.IMAP4.error as e:
+            typ, resp = "BAD", str(e)
+        if typ == "OK":
+            return typ, resp
+    return typ, resp
+
+
 def _subject_for(recipient, default_subject):
     return recipient["subject"] or default_subject
 
@@ -236,7 +282,7 @@ def create_drafts(login, password, sender_name, recipients, default_subject, log
         except imaplib.IMAP4.error:
             raise RuntimeError(AUTH_ERROR_TEXT)
         folder = find_drafts_folder(imap)
-        log(f"Папка черновиков: {folder}")
+        log(f"Папка черновиков: {decode_imap_utf7(folder)}")
         ok = 0
         for i, r in enumerate(recipients, 1):
             try:
@@ -245,10 +291,7 @@ def create_drafts(login, password, sender_name, recipients, default_subject, log
                 )
                 data = msg.as_bytes()
                 date = imaplib.Time2Internaldate(time.time())
-                typ, resp = imap.append(f'"{folder}"', "\\Drafts", date, data)
-                if typ != "OK":
-                    # некоторые серверы не принимают флаг \Drafts — пробуем без него
-                    typ, resp = imap.append(f'"{folder}"', "", date, data)
+                typ, resp = _append_draft(imap, folder, date, data)
                 if typ == "OK":
                     ok += 1
                     log(f"[{i}/{len(recipients)}] черновик для {r['email']} — OK")
