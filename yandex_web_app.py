@@ -7,6 +7,8 @@
 Остановка: кнопка «Выключить сервер» на странице, Ctrl+C или закрыть окно.
 """
 
+import base64
+import hmac
 import imaplib
 import json
 import os
@@ -41,6 +43,11 @@ STATE = {
 }
 LOCK = threading.Lock()
 LAN_IP = "127.0.0.1"
+
+# Для публикации в интернете: пароль на вход (логин любой) и адрес привязки.
+# Локально переменные не задаются — программа работает без пароля, как раньше.
+ACCESS_PASSWORD = os.environ.get("ACCESS_PASSWORD", "")
+BIND_HOST = os.environ.get("BIND_HOST", "0.0.0.0")
 
 PAGE = """<!doctype html>
 <html lang="ru">
@@ -250,7 +257,28 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _check_auth(self):
+        """Если задан ACCESS_PASSWORD — требуем вход (Basic Auth, логин любой)."""
+        if not ACCESS_PASSWORD:
+            return True
+        hdr = self.headers.get("Authorization", "")
+        if hdr.startswith("Basic "):
+            try:
+                decoded = base64.b64decode(hdr[6:]).decode("utf-8", "replace")
+                _, _, pwd = decoded.partition(":")
+                if hmac.compare_digest(pwd.encode("utf-8"), ACCESS_PASSWORD.encode("utf-8")):
+                    return True
+            except Exception:
+                pass
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Basic realm="Rassylka", charset="UTF-8"')
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        return False
+
     def do_GET(self):
+        if not self._check_auth():
+            return
         path = urlparse(self.path).path
         if path == "/":
             url = f"http://{LAN_IP}:{self.server.server_address[1]}"
@@ -272,6 +300,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_POST(self):
+        if not self._check_auth():
+            return
         path = urlparse(self.path).path
         try:
             length = int(self.headers.get("Content-Length") or 0)
@@ -402,7 +432,7 @@ def main():
     server = None
     for port in (8000, 8080, 8765):
         try:
-            server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+            server = ThreadingHTTPServer((BIND_HOST, port), Handler)
             break
         except OSError:
             continue
