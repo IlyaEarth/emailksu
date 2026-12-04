@@ -18,8 +18,8 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Яндекс Почта: черновики и отправка по таблице")
-        self.geometry("700x680")
-        self.minsize(640, 600)
+        self.geometry("700x780")
+        self.minsize(640, 700)
 
         self.recipients = []
         self.file_path = tk.StringVar()
@@ -59,9 +59,13 @@ class App(tk.Tk):
             foreground="#666",
         ).grid(row=6, column=0, columnspan=2, sticky="w")
 
-        ttk.Label(frm, text="Файл с таблицей:").grid(row=7, column=0, sticky="w")
+        ttk.Label(frm, text="Подпись (в конец\nкаждого письма):").grid(row=7, column=0, sticky="nw")
+        self.signature_text = tk.Text(frm, height=4, width=40, font="TkDefaultFont", wrap="word")
+        self.signature_text.grid(row=7, column=1, sticky="ew")
+
+        ttk.Label(frm, text="Файл с таблицей:").grid(row=8, column=0, sticky="w")
         file_row = ttk.Frame(frm)
-        file_row.grid(row=7, column=1, sticky="ew")
+        file_row.grid(row=8, column=1, sticky="ew")
         file_row.columnconfigure(0, weight=1)
         ttk.Entry(file_row, textvariable=self.file_path, state="readonly").grid(
             row=0, column=0, sticky="ew"
@@ -78,11 +82,11 @@ class App(tk.Tk):
         self.progress = ttk.Progressbar(self, mode="determinate")
         self.progress.pack(fill="x", **pad)
 
-        self.log_box = scrolledtext.ScrolledText(self, height=14, state="disabled", wrap="word")
+        self.log_box = scrolledtext.ScrolledText(self, height=12, state="disabled", wrap="word")
         self.log_box.pack(fill="both", expand=True, **pad)
 
         self.log("Выберите файл (.xlsx или .csv): колонка с адресом и колонка с текстом письма. "
-                 "Тема и имя — необязательны.")
+                 "Тема, имя, ссылка и подпись — необязательны.")
 
     # ----- helpers -----
     def log(self, msg):
@@ -136,14 +140,15 @@ class App(tk.Tk):
         if not self.recipients:
             messagebox.showwarning("Нет данных", "Сначала выберите файл с таблицей.")
             return None
+        signature = self.signature_text.get("1.0", "end-1c").strip()
         return (login, password, self.sender_name.get().strip(),
-                self.subject.get().strip(), self.link.get().strip())
+                self.subject.get().strip(), self.link.get().strip(), signature)
 
     def run_job(self, job, title):
         data = self.validate()
         if not data:
             return
-        login, password, sender_name, subject, link = data
+        login, password, sender_name, subject, link, signature = data
         total = len(self.recipients)
         self.set_busy(True)
         self.set_progress(0, total)
@@ -153,7 +158,7 @@ class App(tk.Tk):
             try:
                 ok = job(
                     login, password, sender_name, self.recipients, subject,
-                    self.log, lambda i: self.set_progress(i), link,
+                    self.log, lambda i: self.set_progress(i), link, signature,
                 )
                 self.log(f"Готово: успешно {ok} из {total}.")
                 self.after(0, lambda: messagebox.showinfo(title, f"Готово: успешно {ok} из {total}."))

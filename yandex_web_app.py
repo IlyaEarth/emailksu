@@ -59,7 +59,7 @@ PAGE = """<!doctype html>
  body{font-family:-apple-system,'Segoe UI',Arial,sans-serif;max-width:640px;margin:20px auto;padding:0 14px;color:#222}
  h1{font-size:20px}
  label{display:block;margin:10px 0 4px;font-size:14px}
- input[type=text],input[type=password]{width:100%;padding:8px;border:1px solid #bbb;border-radius:6px;box-sizing:border-box;font-size:15px}
+ input[type=text],input[type=password],textarea{width:100%;padding:8px;border:1px solid #bbb;border-radius:6px;box-sizing:border-box;font-size:15px;font-family:inherit}
  .hint{font-size:12px;color:#777;margin-top:2px}
  button{padding:11px 14px;border:0;border-radius:6px;background:#fc3f1d;color:#fff;font-size:15px;cursor:pointer}
  button.secondary{background:#555}
@@ -89,6 +89,10 @@ PAGE = """<!doctype html>
 <label>Ссылка на файл с Яндекс Диска (необязательно)</label>
 <input id="link" type="text" placeholder="https://disk.yandex.ru/...">
 <div class="hint">Файл прикрепится к каждому письму как вложение (до 15 МБ; больший — добавится ссылкой в текст). На Диске должен быть включён доступ по ссылке.</div>
+
+<label>Подпись (необязательно)</label>
+<textarea id="signature" rows="3" placeholder="С уважением,&#10;Илья Липаков&#10;Eco Friendly Fest 2027"></textarea>
+<div class="hint">Добавится в конец каждого письма.</div>
 
 <label>Файл с таблицей (.xlsx или .csv)</label>
 <input id="file" type="file" accept=".xlsx,.csv">
@@ -162,7 +166,8 @@ function creds(){
     password: document.getElementById('password').value,
     sender_name: document.getElementById('name').value,
     subject: document.getElementById('subject').value,
-    link: document.getElementById('link').value
+    link: document.getElementById('link').value,
+    signature: document.getElementById('signature').value
   };
 }
 
@@ -210,7 +215,7 @@ def _shutdown_and_exit(server):
     os._exit(0)  # гарантированно завершаем процесс (иначе на Mac может зависнуть)
 
 
-def _job(mode, login, password, sender_name, subject, link, recipients):
+def _job(mode, login, password, sender_name, subject, link, signature, recipients):
     def log(msg):
         with LOCK:
             STATE["log"].append(str(msg))
@@ -223,7 +228,7 @@ def _job(mode, login, password, sender_name, subject, link, recipients):
     log(f"— {title}: {len(recipients)} шт., аккаунт {login} —")
     try:
         func = create_drafts if mode == "drafts" else send_letters
-        ok = func(login, password, sender_name, recipients, subject, log, progress, link)
+        ok = func(login, password, sender_name, recipients, subject, log, progress, link, signature)
         log(f"Готово: успешно {ok} из {len(recipients)}.")
     except Exception as e:
         log(f"ОШИБКА: {e}")
@@ -385,6 +390,7 @@ class Handler(BaseHTTPRequestHandler):
                 (params.get("sender_name") or "").strip(),
                 (params.get("subject") or "").strip(),
                 (params.get("link") or "").strip(),
+                (params.get("signature") or "").strip(),
                 recipients,
             ),
             daemon=True,

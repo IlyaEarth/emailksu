@@ -236,7 +236,7 @@ def _clean_header(value):
     return " ".join(str(value or "").split())
 
 
-def build_message(login, sender_name, to_addr, subject, text, link="", attachment=None):
+def build_message(login, sender_name, to_addr, subject, text, link="", attachment=None, signature=""):
     msg = EmailMessage()
     sender_name = _clean_header(sender_name)
     if sender_name:
@@ -252,6 +252,9 @@ def build_message(login, sender_name, to_addr, subject, text, link="", attachmen
         if "://" not in link:
             link = "https://" + link
         text += "\n\n" + link
+    signature = str(signature or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if signature:
+        text += "\n\n" + signature
     msg.set_content(text, charset="utf-8", cte="quoted-printable")
     if attachment:
         name, data, mime = attachment
@@ -345,7 +348,7 @@ def check_login(login, password):
         socket.setdefaulttimeout(None)
 
 
-def create_drafts(login, password, sender_name, recipients, default_subject, log, progress, link=""):
+def create_drafts(login, password, sender_name, recipients, default_subject, log, progress, link="", signature=""):
     attachment, text_link = prepare_attachment(link, log)
     socket.setdefaulttimeout(60)
     try:
@@ -366,7 +369,7 @@ def create_drafts(login, password, sender_name, recipients, default_subject, log
             try:
                 msg = build_message(
                     login, sender_name, r["email"], _subject_for(r, default_subject),
-                    r["text"], text_link, attachment,
+                    r["text"], text_link, attachment, signature,
                 )
                 data = msg.as_bytes()
                 date = imaplib.Time2Internaldate(time.time())
@@ -392,7 +395,7 @@ def _subject_for(recipient, default_subject):
     return recipient["subject"] or default_subject
 
 
-def send_letters(login, password, sender_name, recipients, default_subject, log, progress, link=""):
+def send_letters(login, password, sender_name, recipients, default_subject, log, progress, link="", signature=""):
     attachment, text_link = prepare_attachment(link, log)
     socket.setdefaulttimeout(60)
     try:
@@ -411,7 +414,7 @@ def send_letters(login, password, sender_name, recipients, default_subject, log,
             try:
                 msg = build_message(
                     login, sender_name, r["email"], _subject_for(r, default_subject),
-                    r["text"], text_link, attachment,
+                    r["text"], text_link, attachment, signature,
                 )
                 smtp.send_message(msg, from_addr=login, to_addrs=[r["email"]])
                 ok += 1
