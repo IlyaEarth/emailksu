@@ -14,15 +14,10 @@ id.yandex.ru -> Безопасность -> Пароли приложений ->
 import base64
 import csv
 import imaplib
-import json
 import re
 import smtplib
 import socket
-import ssl
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from email.header import Header
 from email.message import EmailMessage
 from email.utils import formataddr, formatdate
@@ -33,9 +28,7 @@ IMAP_PORT = 993
 SMTP_HOST = "smtp.yandex.ru"
 SMTP_PORT = 465
 
-USER_AGENT = "YandexDrafts/1.0"
-DISK_API = "https://cloud-api.yandex.net/v1/disk/public/resources"
-MAX_ATTACH_SIZE = 15 * 1024 * 1024  # больше — добавляем ссылкой в текст
+MAX_ATTACH_SIZE = 15 * 1024 * 1024  # лимит вложения
 
 EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]{2,}$")
 
@@ -56,6 +49,20 @@ CONN_ERROR_TEXT = (
     "Если перед этим были неудачные попытки входа — подождите минуту и повторите. "
     "Подробности: {err}"
 )
+
+
+class ChunkedIMAP4SSL(imaplib.IMAP4_SSL):
+    """IMAP с отправкой данных кусками по 64 КБ.
+
+    Лечит ошибку 'SSL: BAD_LENGTH' при загрузке больших писем
+    (с вложениями) через VPN и другие туннели."""
+
+    CHUNK = 65536
+
+    def send(self, data):
+        view = memoryview(bytes(data))
+        for i in range(0, len(view), self.CHUNK):
+            super().send(view[i:i + self.CHUNK].tobytes())
 
 
 # ---------------------------------------------------------------- таблица ---
@@ -167,67 +174,6 @@ def load_recipients(path):
     return parse_rows(rows)
 
 
-# ------------------------------------------------------------- яндекс диск ---
-
-def _urlopen(req, timeout):
-    """urlopen с проверкой сертификата. Если Python на Mac не смог проверить
-    цепочку сертификатов Яндекса (неполная цепочка от сервера), повторяем без
-    проверки — скачивается публичный файл, риск минимален."""
-    try:
-        return urllib.request.urlopen(req, timeout=timeout)
-    except urllib.error.URLError as e:
-        if "CERTIFICATE_VERIFY_FAILED" not in str(e):
-            raise
-        ctx = ssl._create_unverified_context()
-        return urllib.request.urlopen(req, timeout=timeout, context=ctx)
-
-
-def _disk_api_get(url):
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with _urlopen(req, timeout=30) as r:
-        return json.loads(r.read().decode("utf-8"))
-
-
-def prepare_attachment(link, log):
-    """По ссылке на публичный файл Яндекс Диска возвращает (вложение, ссылка_в_текст).
-
-    Файл до MAX_ATTACH_SIZE скачивается и прикрепляется к письму настоящим
-    вложением; больший — возвращается как ссылка для добавления в текст.
-    """
-    link = " ".join(str(link or "").split())
-    if not link:
-        return None, ""
-    q = urllib.parse.urlencode({"public_key": link})
-    try:
-        meta = _disk_api_get(f"{DISK_API}?{q}")
-    except Exception as e:
-        raise RuntimeError(
-            "Не удалось открыть ссылку на Яндекс Диск. Проверьте, что файл существует "
-            "и у него включён доступ по ссылке (на Диске: Поделиться -> "
-            "«Доступ по ссылке»). Подробности: " + str(e)
-        )
-    name = meta.get("name") or "file"
-    size = int(meta.get("size") or 0)
-    mime = meta.get("mime_type") or "application/octet-stream"
-    limit_mb = MAX_ATTACH_SIZE // 1024 // 1024
-    if size > MAX_ATTACH_SIZE:
-        log(f"Файл «{name}» — {size // 1024 // 1024} МБ, больше {limit_mb} МБ: "
-            f"вложением отправить нельзя, добавляю ссылку в текст письма.")
-        return None, link
-    try:
-        dl = _disk_api_get(f"{DISK_API}/download?{q}")
-        req = urllib.request.Request(dl["href"], headers={"User-Agent": USER_AGENT})
-        with _urlopen(req, timeout=180) as r:
-            data = r.read(MAX_ATTACH_SIZE + 1)
-    except Exception as e:
-        raise RuntimeError(f"Не удалось скачать файл с Яндекс Диска: {e}")
-    if len(data) > MAX_ATTACH_SIZE:
-        log(f"Файл «{name}» оказался больше {limit_mb} МБ — добавляю ссылку в текст письма.")
-        return None, link
-    log(f"Вложение: «{name}», {max(1, len(data) // 1024)} КБ — прикрепится к каждому письму.")
-    return (name, data, mime), ""
-
-
 # ----------------------------------------------------------------- письма ---
 
 def _clean_header(value):
@@ -236,7 +182,8 @@ def _clean_header(value):
     return " ".join(str(value or "").split())
 
 
-def build_message(login, sender_name, to_addr, subject, text, link="", attachment=None, signature=""):
+def build_message(login, sender_name, to_addr, subject, text, attachment=None, signature=""):
+    """Собирает письмо. attachment — кортеж (имя, байты, mime-тип) или None."""
     msg = EmailMessage()
     sender_name = _clean_header(sender_name)
     if sender_name:
@@ -247,11 +194,6 @@ def build_message(login, sender_name, to_addr, subject, text, link="", attachmen
     msg["Subject"] = _clean_header(subject)
     msg["Date"] = formatdate(localtime=True)
     text = (text or "").rstrip()
-    link = " ".join(str(link or "").split())
-    if link:
-        if "://" not in link:
-            link = "https://" + link
-        text += "\n\n" + link
     signature = str(signature or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     if signature:
         text += "\n\n" + signature
@@ -336,7 +278,7 @@ def check_login(login, password):
     """Проверяет логин/пароль приложения. Бросает исключение при ошибке."""
     socket.setdefaulttimeout(30)
     try:
-        imap = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT)
+        imap = ChunkedIMAP4SSL(IMAP_HOST, IMAP_PORT)
         try:
             imap.login(login, password)
         finally:
@@ -348,11 +290,18 @@ def check_login(login, password):
         socket.setdefaulttimeout(None)
 
 
-def create_drafts(login, password, sender_name, recipients, default_subject, log, progress, link="", signature=""):
-    attachment, text_link = prepare_attachment(link, log)
-    socket.setdefaulttimeout(60)
+def _log_attachment(attachment, log):
+    if attachment:
+        name, data, _ = attachment
+        log(f"Вложение: «{name}», {max(1, len(data) // 1024)} КБ — прикрепится к каждому письму.")
+
+
+def create_drafts(login, password, sender_name, recipients, default_subject, log, progress,
+                  attachment=None, signature=""):
+    _log_attachment(attachment, log)
+    socket.setdefaulttimeout(120)
     try:
-        imap = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT)
+        imap = ChunkedIMAP4SSL(IMAP_HOST, IMAP_PORT)
     except (OSError, imaplib.IMAP4.error) as e:
         raise RuntimeError(CONN_ERROR_TEXT.format(err=e))
     try:
@@ -369,7 +318,7 @@ def create_drafts(login, password, sender_name, recipients, default_subject, log
             try:
                 msg = build_message(
                     login, sender_name, r["email"], _subject_for(r, default_subject),
-                    r["text"], text_link, attachment, signature,
+                    r["text"], attachment, signature,
                 )
                 data = msg.as_bytes()
                 date = imaplib.Time2Internaldate(time.time())
@@ -395,9 +344,10 @@ def _subject_for(recipient, default_subject):
     return recipient["subject"] or default_subject
 
 
-def send_letters(login, password, sender_name, recipients, default_subject, log, progress, link="", signature=""):
-    attachment, text_link = prepare_attachment(link, log)
-    socket.setdefaulttimeout(60)
+def send_letters(login, password, sender_name, recipients, default_subject, log, progress,
+                 attachment=None, signature=""):
+    _log_attachment(attachment, log)
+    socket.setdefaulttimeout(120)
     try:
         smtp = smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT)
     except (OSError, smtplib.SMTPException) as e:
@@ -414,7 +364,7 @@ def send_letters(login, password, sender_name, recipients, default_subject, log,
             try:
                 msg = build_message(
                     login, sender_name, r["email"], _subject_for(r, default_subject),
-                    r["text"], text_link, attachment, signature,
+                    r["text"], attachment, signature,
                 )
                 smtp.send_message(msg, from_addr=login, to_addrs=[r["email"]])
                 ok += 1

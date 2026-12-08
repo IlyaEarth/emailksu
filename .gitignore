@@ -1,8 +1,11 @@
 # готовые программы и служебные файлы сборки — на GitHub не нужны
+Рассылка.app/
 YandexDrafts.app/
-YandexDraftsWeb
+YandexDraftsWeb*
+*.zip
 dist/
 build/
 *.spec
 .venv/
 __pycache__/
+frontend/node_modules/
