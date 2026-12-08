@@ -40,6 +40,8 @@ from mail_core import (
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 
+VERSION = "2.2"
+
 STATE = {
     "recipients": [],
     "filename": "",
@@ -178,6 +180,7 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK:
                 att = STATE["attachment"]
                 snap = {
+                    "version": VERSION,
                     "running": STATE["running"],
                     "done": STATE["done"],
                     "total": STATE["total"],

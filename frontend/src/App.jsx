@@ -10,6 +10,10 @@ function formatSize(bytes) {
 
 async function api(path, options) {
   const r = await fetch(path, options)
+  const ct = r.headers.get('content-type') || ''
+  if (!ct.includes('application/json')) {
+    throw new Error(`сервер ответил ${r.status} — похоже, запущена старая копия программы. Закройте её (кнопка «Выключить сервер» или Cmd+Q) и запустите заново`)
+  }
   return r.json()
 }
 
@@ -33,6 +37,7 @@ export default function App() {
   const [log, setLog] = useState([])
   const [done, setDone] = useState(0)
   const [total, setTotal] = useState(0)
+  const [ver, setVer] = useState('')
 
   const logRef = useRef(null)
   const pollRef = useRef(null)
@@ -42,6 +47,7 @@ export default function App() {
   const refresh = useCallback(async () => {
     try {
       const s = await api('/api/status')
+      if (s.version) setVer(s.version)
       setLog(s.log)
       setDone(s.done)
       setTotal(s.total)
@@ -124,7 +130,7 @@ export default function App() {
       })
       if (s.ok) { setAiText(s.text); setUseTemplate(true) }
       else alert(s.error)
-    } catch (e) { alert('ИИ не ответил, попробуйте ещё раз') }
+    } catch (e) { alert('ИИ не ответил: ' + (e.message || 'попробуйте ещё раз')) }
     setGenerating(false)
   }
 
@@ -330,6 +336,7 @@ export default function App() {
         )}
 
         <footer className="footer">
+          {ver && <span>Рассылка v{ver} · </span>}
           Черновики появятся в папке «Черновики» вашей Яндекс Почты — проверьте их перед отправкой.
         </footer>
       </div>
