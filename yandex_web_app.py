@@ -31,7 +31,9 @@ from mail_core import (
     MAX_ATTACH_SIZE,
     check_login,
     create_drafts,
+    generate_letter,
     load_recipients,
+    render_template,
     send_letters,
 )
 
@@ -77,7 +79,8 @@ def _shutdown_and_exit(server):
     os._exit(0)  # гарантированно завершаем процесс
 
 
-def _job(mode, login, password, sender_name, subject, signature, attachment, recipients):
+def _job(mode, login, password, sender_name, subject, signature, attachment, recipients,
+         use_template, template):
     def log(msg):
         with LOCK:
             STATE["log"].append(str(msg))
@@ -85,6 +88,10 @@ def _job(mode, login, password, sender_name, subject, signature, attachment, rec
     def progress(i):
         with LOCK:
             STATE["done"] = i
+
+    if use_template:
+        recipients = [dict(r, text=render_template(template, r)) for r in recipients]
+        log("Текст писем — из ИИ-шаблона (одинаковый для всех).")
 
     title = "Создание черновиков" if mode == "drafts" else "Отправка писем"
     log(f"— {title}: {len(recipients)} шт., аккаунт {login} —")
@@ -202,6 +209,8 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(length)
         if path == "/api/upload":
             self._upload_table(body)
+        elif path == "/api/generate":
+            self._generate(body)
         elif path == "/api/upload_attachment":
             self._upload_attachment(body)
         elif path == "/api/clear_attachment":
@@ -241,7 +250,9 @@ class Handler(BaseHTTPRequestHandler):
         with LOCK:
             STATE["recipients"] = recipients
             STATE["filename"] = fname
-        self._json({"ok": True, "count": len(recipients), "skipped": skipped})
+        has_text = any(r["text"] for r in recipients)
+        self._json({"ok": True, "count": len(recipients), "skipped": skipped,
+                    "has_text": has_text})
 
     def _upload_attachment(self, body):
         fname = unquote(self.headers.get("X-Filename", "file"))
@@ -258,6 +269,23 @@ class Handler(BaseHTTPRequestHandler):
             STATE["attachment"] = (fname, body, mime)
         self._json({"ok": True, "name": fname, "size": len(body)})
 
+    def _generate(self, body):
+        try:
+            params = json.loads(body.decode("utf-8"))
+        except Exception:
+            self._json({"ok": False, "error": "Некорректный запрос"})
+            return
+        prompt = (params.get("prompt") or "").strip()
+        if not prompt:
+            self._json({"ok": False, "error": "Опишите, о чём должно быть письмо"})
+            return
+        try:
+            text = generate_letter(prompt)
+        except Exception as e:
+            self._json({"ok": False, "error": str(e)})
+            return
+        self._json({"ok": True, "text": text})
+
     def _start(self, body):
         try:
             params = json.loads(body.decode("utf-8"))
@@ -267,6 +295,8 @@ class Handler(BaseHTTPRequestHandler):
         login = (params.get("login") or "").strip()
         password = (params.get("password") or "").strip().replace(" ", "")
         mode = params.get("mode")
+        use_template = bool(params.get("use_template"))
+        template = (params.get("template") or "").strip()
         if "@" not in login:
             self._json({"ok": False, "error": "Введите адрес почты (логин)"})
             return
@@ -276,6 +306,9 @@ class Handler(BaseHTTPRequestHandler):
         if mode not in ("drafts", "send"):
             self._json({"ok": False, "error": "Неизвестный режим"})
             return
+        if use_template and not template:
+            self._json({"ok": False, "error": "Шаблон пуст — сгенерируйте письмо ИИ"})
+            return
         with LOCK:
             if STATE["running"]:
                 self._json({"ok": False, "error": "Уже выполняется другая задача"})
@@ -283,6 +316,10 @@ class Handler(BaseHTTPRequestHandler):
             recipients = list(STATE["recipients"])
             if not recipients:
                 self._json({"ok": False, "error": "Сначала загрузите файл с таблицей"})
+                return
+            if not use_template and not any(r["text"] for r in recipients):
+                self._json({"ok": False, "error": "В таблице нет колонки с текстом — "
+                             "сгенерируйте письмо ИИ или добавьте колонку с текстом"})
                 return
             attachment = STATE["attachment"]
             STATE.update(
@@ -299,6 +336,8 @@ class Handler(BaseHTTPRequestHandler):
                 (params.get("signature") or "").strip(),
                 attachment,
                 recipients,
+                use_template,
+                template,
             ),
             daemon=True,
         ).start()

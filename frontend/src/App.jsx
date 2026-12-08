@@ -20,7 +20,12 @@ export default function App() {
   const [subject, setSubject] = useState('')
   const [signature, setSignature] = useState('')
 
-  const [table, setTable] = useState(null) // {name, count, skipped}
+  const [aiPrompt, setAiPrompt] = useState('')
+  const [aiText, setAiText] = useState('')
+  const [useTemplate, setUseTemplate] = useState(false)
+  const [generating, setGenerating] = useState(false)
+
+  const [table, setTable] = useState(null) // {name, count, skipped, hasText}
   const [attach, setAttach] = useState(null) // {name, size}
   const [uploading, setUploading] = useState('')
 
@@ -42,7 +47,7 @@ export default function App() {
       setTotal(s.total)
       setRunning(s.running)
       if (s.loaded > 0) {
-        setTable((t) => t || { name: s.filename, count: s.loaded, skipped: 0 })
+        setTable((t) => t || { name: s.filename, count: s.loaded, skipped: 0, hasText: true })
       }
       if (s.attachment_name) {
         setAttach((a) => a || { name: s.attachment_name, size: s.attachment_size })
@@ -77,7 +82,7 @@ export default function App() {
         headers: { 'X-Filename': encodeURIComponent(file.name) },
         body: buf,
       })
-      if (s.ok) setTable({ name: file.name, count: s.count, skipped: s.skipped })
+      if (s.ok) setTable({ name: file.name, count: s.count, skipped: s.skipped, hasText: s.has_text })
       else { setTable(null); alert(s.error) }
     } catch (e) { alert('Ошибка загрузки файла') }
     setUploading('')
@@ -109,6 +114,20 @@ export default function App() {
     if (attachInput.current) attachInput.current.value = ''
   }
 
+  async function generate() {
+    setGenerating(true)
+    try {
+      const s = await api('/api/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt: aiPrompt }),
+      })
+      if (s.ok) { setAiText(s.text); setUseTemplate(true) }
+      else alert(s.error)
+    } catch (e) { alert('ИИ не ответил, попробуйте ещё раз') }
+    setGenerating(false)
+  }
+
   function creds() {
     return {
       login, password,
@@ -129,12 +148,17 @@ export default function App() {
 
   async function startJob(mode) {
     if (!table) { alert('Сначала выберите файл с таблицей'); return }
+    const tpl = useTemplate && !!aiText.trim()
+    if (!tpl && table.hasText === false) {
+      alert('В таблице нет колонки с текстом — сгенерируйте письмо ИИ и включите шаблон')
+      return
+    }
     if (mode === 'send' &&
         !confirm(`Письма будут отправлены реальным получателям (${table.count} шт.). Продолжить?`)) return
     const s = await api('/api/start', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...creds(), mode }),
+      body: JSON.stringify({ ...creds(), mode, use_template: tpl, template: aiText }),
     })
     if (!s.ok) { alert(s.error); return }
     setLog([])
@@ -218,6 +242,11 @@ export default function App() {
                   {table.skipped ? `, пропущено — ${table.skipped}` : ''}
                 </div>
               )}
+              {table && table.hasText === false && (
+                <div className="chip warn">
+                  ⚠ нет колонки с текстом — сгенерируйте письмо ИИ ниже
+                </div>
+              )}
             </div>
             <div>
               <input ref={attachInput} type="file" hidden
@@ -238,6 +267,38 @@ export default function App() {
               )}
             </div>
           </div>
+        </section>
+
+        <section className="card ai-card">
+          <h2>✨ ИИ-помощник</h2>
+          <label className="field">
+            <span>Опишите письмо своими словами — ИИ напишет шаблон</span>
+            <textarea rows="3" value={aiPrompt}
+                      placeholder="Например: приглашаем компании стать партнёрами эко-фестиваля в Ташкенте в апреле 2027, ожидаем 4000 гостей, просим ответить до конца месяца"
+                      onChange={(e) => setAiPrompt(e.target.value)} />
+          </label>
+          <button type="button" className="btn ai"
+                  disabled={generating || running || !aiPrompt.trim()}
+                  onClick={generate}>
+            {generating ? '✨ ИИ пишет письмо…' : '✨ Сгенерировать письмо'}
+          </button>
+          {aiText !== '' && (
+            <div className="ai-result">
+              <label className="field">
+                <span>Шаблон письма — можно править</span>
+                <textarea rows="9" value={aiText}
+                          onChange={(e) => setAiText(e.target.value)} />
+              </label>
+              <label className="check">
+                <input type="checkbox" checked={useTemplate}
+                       onChange={(e) => setUseTemplate(e.target.checked)} />
+                <span>Использовать этот текст для всех писем (вместо колонки из таблицы)</span>
+              </label>
+              <p className="hint">
+                Можно вставить {'{имя}'} — подставится имя из колонки «имя», если она есть в таблице.
+              </p>
+            </div>
+          )}
         </section>
 
         <div className="actions">

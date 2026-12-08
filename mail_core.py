@@ -14,10 +14,14 @@ id.yandex.ru -> Безопасность -> Пароли приложений ->
 import base64
 import csv
 import imaplib
+import json
 import re
 import smtplib
 import socket
+import ssl
 import time
+import urllib.error
+import urllib.request
 from email.header import Header
 from email.message import EmailMessage
 from email.utils import formataddr, formatdate
@@ -29,6 +33,17 @@ SMTP_HOST = "smtp.yandex.ru"
 SMTP_PORT = 465
 
 MAX_ATTACH_SIZE = 15 * 1024 * 1024  # лимит вложения
+
+USER_AGENT = "Rassylka/2.0"
+POLLINATIONS_URL = "https://text.pollinations.ai/"
+
+LETTER_SYSTEM_PROMPT = (
+    "Ты — помощник по деловой переписке. По описанию пользователя напиши текст письма "
+    "на русском языке. Верни ТОЛЬКО текст письма: без темы письма, без пояснений, "
+    "без markdown-разметки. Не выдумывай конкретные цифры, имена и контакты, "
+    "которых нет в описании. Если подпись не указана — закончи нейтральным "
+    "«С уважением,» без выдуманных имён."
+)
 
 EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]{2,}$")
 
@@ -128,17 +143,17 @@ def parse_rows(rows):
         data = rows
 
     if idx["text"] is None or idx["text"] == idx["email"]:
-        # колонка с самым длинным суммарным текстом (кроме email-колонки)
+        # колонка с самым длинным суммарным текстом
+        # (кроме колонок адреса, темы и имени)
         best_col, best_len = None, 0
         for i in range(max(len(r) for r in data)):
-            if i == idx["email"]:
+            if i in (idx["email"], idx["subject"], idx["name"]):
                 continue
             total = sum(len(r[i]) for r in data if i < len(r))
             if total > best_len:
                 best_col, best_len = i, total
-        if best_col is None or best_len == 0:
-            raise ValueError("Не найдена колонка с текстом письма")
-        idx["text"] = best_col
+        # текст может отсутствовать — тогда его даст ИИ-шаблон
+        idx["text"] = best_col if best_len > 0 else None
 
     recipients, skipped = [], 0
     for r in data:
@@ -381,3 +396,48 @@ def send_letters(login, password, sender_name, recipients, default_subject, log,
         return ok
     finally:
         socket.setdefaulttimeout(None)
+
+
+# ------------------------------------------------------------------- ИИ ---
+
+def _urlopen(req, timeout):
+    """urlopen с проверкой сертификата. Если Python на Mac не смог проверить
+    цепочку сертификатов (неполная цепочка от сервера), повторяем без проверки."""
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.URLError as e:
+        if "CERTIFICATE_VERIFY_FAILED" not in str(e):
+            raise
+        ctx = ssl._create_unverified_context()
+        return urllib.request.urlopen(req, timeout=timeout, context=ctx)
+
+
+def generate_letter(prompt):
+    """Генерирует текст письма бесплатным ИИ (text.pollinations.ai, без ключа)."""
+    payload = json.dumps({
+        "messages": [
+            {"role": "system", "content": LETTER_SYSTEM_PROMPT},
+            {"role": "user", "content": str(prompt)},
+        ],
+        "model": "openai",
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        POLLINATIONS_URL, data=payload,
+        headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
+    )
+    try:
+        with _urlopen(req, timeout=90) as r:
+            text = r.read().decode("utf-8", "replace").strip()
+    except Exception as e:
+        raise RuntimeError(f"ИИ сейчас недоступен, попробуйте через минуту. Подробности: {e}")
+    if not text:
+        raise RuntimeError("ИИ вернул пустой ответ — попробуйте ещё раз.")
+    return text
+
+
+def render_template(template, recipient):
+    """Подставляет {имя} и {email} получателя в шаблон письма."""
+    text = str(template or "")
+    text = text.replace("{имя}", recipient.get("name") or "")
+    text = text.replace("{email}", recipient.get("email") or "")
+    return text.strip()
